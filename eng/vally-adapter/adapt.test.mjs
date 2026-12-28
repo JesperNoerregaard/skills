@@ -613,7 +613,7 @@ test("writes an explicit invalid verdict for every expected eval", () => {
   });
 });
 
-test("every verdict records requested and observed execution provenance", () => {
+test("every verdict records requested and observed execution provenance, including executor recovery", () => {
   withTempDir((root) => {
     const manifestPath = join(root, "runtime-identity.json");
     writeFileSync(
@@ -630,7 +630,13 @@ test("every verdict records requested and observed execution provenance", () => 
       "clean",
       5,
       [evalFile, missingEval],
-      createExperimentWithNativeLogs,
+      (directory) => {
+        const runDir = createExperimentWithNativeLogs(directory);
+        const path = join(runDir, "baseline", "results.jsonl");
+        const record = JSON.parse(readFileSync(path, "utf8").trim());
+        writeJsonl(path, [{ ...record, executorRetry: { attempt: 1, recoveredFrom: { status: "timeout" } } }]);
+        return runDir;
+      },
       undefined,
       ["--execution-context", manifestPath, "--reasoning-effort", "high", "--model", "gpt-5.3-codex", "--judge-model", "claude-opus-4.6"],
     );
@@ -647,6 +653,7 @@ test("every verdict records requested and observed execution provenance", () => 
     assert.equal(context.toolSchemas["gpt-5.3-codex"].sha256, "abc");
     assert.equal(context.observed.trials, 2);
     assert.equal(context.observed.trialsWithSessionLog, 2);
+    assert.equal(context.executorRecovered, true);
     assert.deepEqual(context.observed.runtimeVersions, { "1.0.103": 2 });
     assert.deepEqual(context.byVariant.skilled.terminalPhases, { final_answer: 1 });
 
@@ -657,6 +664,7 @@ test("every verdict records requested and observed execution provenance", () => 
     assert.equal(missing.state, VERDICT_STATES.INVALID_INCONCLUSIVE);
     assert.equal(missing.executionContext.toolchain.runtimeVersion, "1.0.103");
     assert.equal(missing.executionContext.observed.trials, 0);
+    assert.equal(missing.executionContext.executorRecovered, false);
   });
 });
 
@@ -865,6 +873,22 @@ test("ordered events require a non-skill tool call after activation", () => {
     }),
     true,
   );
+});
+
+test("baseline-arm timeouts survive comparison adaptation", () => {
+  const baselineByStim = new Map([
+    ["Scenario 1", [{ trajectory: { endReason: "agent_timeout" } }]],
+  ]);
+  const verdict = comparisonToVerdict(
+    reportFromScores([1, 1, 1, 1, 1]),
+    IDENTITY,
+    { ...EMPTY_ROLES, baselineByStim },
+    new Set(),
+  );
+  const scenario = verdict.scenarios.find((item) => item.scenarioName === "Scenario 1");
+  assert.equal(scenario.baselineTimedOut, true);
+  assert.equal(scenario.baseline.timedOut, true);
+  assert.equal(scenario.timedOut, false);
 });
 
 test("post-activation telemetry distinguishes continuation from activation-only completion", () => {
@@ -1152,6 +1176,51 @@ test("ungraded plugin executor errors count as tool failures without changing th
   });
   assert.equal(verdict.failureClassification.plugin.tool, 2);
   assert.equal(verdict.failureClassification.plugin.failedRuns, 2);
+});
+
+test("executor errors omitted from comparison invalidate either required arm", () => {
+  for (const role of ["baselineByStim", "skilledByStim"]) {
+    const verdict = comparisonToVerdict(reportFromScores([1, 1, 1, 1, 1]), IDENTITY, {
+      ...EMPTY_ROLES,
+      [role]: new Map([
+        ["Failed setup", [{
+          status: "error",
+          error: "NU1100: PackageSourceMapping excluded the local feed",
+          shardKey: "eval::trial-0",
+        }]],
+      ]),
+    });
+    assert.equal(verdict.state, "INVALID_INCONCLUSIVE", role);
+    assert.equal(verdict.conclusive, false, role);
+    assert.equal(verdict.passed, false, role);
+    assert.deepEqual(verdict.stateReason, { code: "executor_trial_error", phase: "executor" });
+    assert.equal(verdict.errors[0].stimulusName, "Failed setup");
+    assert.equal(verdict.errors[0].trialIndex, 0);
+    assert.match(verdict.errors[0].message, /NU1100/);
+    assert.match(verdict.reason, /executor errors: 1/);
+  }
+});
+
+test("both required arms failing the same stimulus cannot produce a valid null", () => {
+  const failures = new Map([["Failed setup", [{ status: "error", error: "Setup failed" }]]]);
+  const verdict = comparisonToVerdict(reportFromScores([0, 0, 0, 0, 0]), IDENTITY, {
+    ...EMPTY_ROLES,
+    baselineByStim: failures,
+    skilledByStim: failures,
+  });
+  assert.equal(verdict.state, "INVALID_INCONCLUSIVE");
+  assert.equal(verdict.errors.filter((error) => error.phase === "executor").length, 2);
+  assert.equal(verdict.conclusive, false);
+});
+
+test("a successful canonical replacement does not count as an executor error", () => {
+  const verdict = comparisonToVerdict(reportFromScores([1, 1, 1, 1, 1]), IDENTITY, {
+    ...EMPTY_ROLES,
+    baselineByStim: new Map([["Recovered setup", [{ status: "success", trajectory: {} }]]]),
+    skilledByStim: new Map([["Recovered setup", [{ status: "success", trajectory: {} }]]]),
+  });
+  assert.equal(verdict.state, "VALID_PASS");
+  assert.equal(verdict.errors.length, 0);
 });
 
 test("agent targets do not attribute failures to skill routing", () => {

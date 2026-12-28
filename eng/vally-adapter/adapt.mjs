@@ -894,6 +894,7 @@ function roleToDashboard(role) {
   return {
     judgeResult: { overallScore: role.overallScore },
     metrics: role.metrics,
+    timedOut: role.timedOut,
   };
 }
 
@@ -1857,6 +1858,24 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
   const unmatchedTrialCount = unmatchedBaseline.length + unmatchedTreatment.length;
   const identityErrors = comparisonTrialIdentityErrors(report);
   const nonActivation = nonActivationStims ?? new Set();
+  // Both arms can fail before producing trajectories, leaving no unmatched pair
+  // for Vally to report. Preserve those executor failures independently.
+  const executorErrors = [
+    ["baseline", roles.baselineByStim],
+    ["skilled", roles.skilledByStim],
+  ].flatMap(([variant, byStimulus]) =>
+    [...(byStimulus ?? new Map())].flatMap(([stimulusName, records]) =>
+      records.filter((record) => record?.status === "error").map((record) => ({
+        phase: "executor",
+        kind: "unknown",
+        code: "executor_trial_error",
+        variant: record.variant ?? variant,
+        stimulusName,
+        trialIndex: recordTrialIndex(record),
+        message: String(record.error ?? "Executor trial failed without an error message"),
+      })),
+    ),
+  );
 
   // Raw paired trials remain authoritative for report-integrity checks, retry
   // accounting, and within-stimulus reliability. They are not independent task
@@ -1886,6 +1905,7 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
 
   const conclusive =
     s.erroredCount === 0 &&
+    executorErrors.length === 0 &&
     unmatchedTrialCount === 0 &&
     summaryAgrees &&
     identityErrors.length === 0;
@@ -2021,6 +2041,7 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
         : null,
       observedInAnyRole: observedStimulusNames.has(name),
       timedOut: Boolean(skilled?.timedOut),
+      baselineTimedOut: Boolean(baseline?.timedOut),
       stimulusWork: workKind,
       skillActivationIsolated: activationDiagnostics(
         skilled,
@@ -2177,8 +2198,8 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
   // "not credible (p > alpha)" wording used to misdescribe as a measured null.
   const discordant = wins + losses;
   const credibility =
-    s.erroredCount > 0
-      ? "inconclusive (comparison errors)"
+    executorErrors.length > 0 || s.erroredCount > 0
+      ? `inconclusive (${executorErrors.length > 0 ? "executor" : "comparison"} errors)`
       : unmatchedTrialCount > 0
         ? "inconclusive (unmatched trajectories)"
         : !summaryAgrees
@@ -2221,6 +2242,7 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
       ? `, ${excludedScenarioEvidence.count} dormancy stimulus/stimuli excluded from preference`
       : ""}` +
     `${s.erroredCount ? `, ${s.erroredCount} errored` : ""}` +
+    `${executorErrors.length ? `, executor errors: ${executorErrors.length}` : ""}` +
     `${unmatchedTrialCount ? `, ${unmatchedTrialCount} unmatched` : ""} — ${credibility}`;
 
   const unresolvedErrors = (report.stimuli ?? []).flatMap((stimulus) =>
@@ -2257,11 +2279,13 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
     stateReason =
       identityErrors.length > 0
         ? { code: identityErrors[0].code, phase: "comparison_pairing" }
-        : unresolvedErrors.length > 0
-          ? { code: "comparison_judge_error", phase: "comparison_judge" }
-          : unmatchedTrialCount > 0
-            ? { code: "unmatched_trajectories", phase: "comparison_pairing" }
-            : { code: "comparison_summary_mismatch", phase: "adapter" };
+        : executorErrors.length > 0
+          ? { code: "executor_trial_error", phase: "executor" }
+          : unresolvedErrors.length > 0
+            ? { code: "comparison_judge_error", phase: "comparison_judge" }
+            : unmatchedTrialCount > 0
+              ? { code: "unmatched_trajectories", phase: "comparison_pairing" }
+              : { code: "comparison_summary_mismatch", phase: "adapter" };
   } else if (!activationContract.passed) {
     state = VERDICT_STATES.VALID_NO_CHANGE;
     stateReason = { code: "activation_contract_failed", phase: "activation" };
@@ -2376,7 +2400,7 @@ function comparisonToVerdict(report, identity, roles, nonActivationStims, target
       recoveredErrors: [],
       persistentErrors: [],
     },
-    errors: [...identityErrors, ...unresolvedErrors],
+    errors: [...identityErrors, ...executorErrors, ...unresolvedErrors],
     recoveredErrors,
     scenarios,
     reason,
@@ -2707,10 +2731,12 @@ function loadExecutionManifest(path) {
 function buildExecutionContext({ recordsByVariant, nativeIndex, manifestResult, requested }) {
   const observed = emptyObservedProvenance();
   const byVariant = {};
+  let executorRecovered = false;
   for (const [variant, records] of Object.entries(recordsByVariant ?? {})) {
     if (!records || records.length === 0) continue;
     const variantObserved = emptyObservedProvenance();
     for (const record of records) {
+      if (record.executorRetry?.recoveredFrom) executorRecovered = true;
       const trajectoryId = record.trajectory?.id;
       const session = summarizeNativeSession(
         trajectoryId ? nativeIndex?.get(trajectoryId) : null,
@@ -2738,6 +2764,7 @@ function buildExecutionContext({ recordsByVariant, nativeIndex, manifestResult, 
     toolSchemas: manifest?.toolSchemas ?? null,
     observed,
     byVariant,
+    executorRecovered,
     finishReason: {
       available: false,
       reason:

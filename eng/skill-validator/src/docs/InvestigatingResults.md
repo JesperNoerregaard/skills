@@ -1,11 +1,42 @@
 # Investigating Evaluation Results
 
+The `evaluation.yml` profile `fusion` runs Vally skill evaluations with
+`model: auto`, executor `autoTier: hydrafusion` (Fusion High), default reasoning
+effort, and `claude-haiku-4.5` as judge. Scheduled `default`-profile runs
+(Monday, Wednesday, Friday) also include `auto`; PR gates, `/evaluate` flags, and
+manual `default` or `full` dispatches do not.
+Artifact names end in `--auto`; confirm `autoTier: hydrafusion` in the generated
+experiment and native session logs before identifying these results as Fusion.
+Native custom-agent and workflow-package evaluations are excluded with a
+discovery warning because those runners do not expose this routing setting.
+Experiment generation must succeed: this profile cannot fall back to generic
+Auto. Leave `publish_eval_data` false for an isolated comparison run.
+To follow a priority-plugin pilot without duplicating it, leave `plugin` blank
+and set `matrix_profile: fusion-remaining`. This excludes `dotnet`, `dotnet-msbuild`,
+and `dotnet-test` while preserving the shared four-job matrix concurrency cap.
+The experimental plugin remains an explicit single-plugin dispatch.
+Fusion probes pass the selected token at both client and session scope. The
+trusted Vally launcher also supplies session-scoped authentication for
+`auto/hydrafusion` only; client authentication alone does not establish the
+identity needed for Auto routing. Other models and explicit session identities
+are unchanged. A missing selected token fails rather than using a stored account.
+
+For Vally skill results, unresolved baseline or isolated-skilled executor
+errors invalidate a measurement with `stateReason.code: executor_trial_error`,
+even when both arms failed before producing trajectories and the comparison
+omitted that stimulus. Inspect `errors[]` for `phase: executor`, variant,
+stimulus, trial index, and the original error. `erroredCount` remains the
+comparison-judge count; plugin-only errors are report-only.
+
 > **⚠️ Skill evaluations run on Vally; custom-agent evaluations use this runner
 > as an execution lane.** The CI pipeline adapts native agent results through
 > `eng/vally-adapter/adapt-agent-results.mjs` before publishing them, so use
 > `eng/vally-adapter/InvestigatingResults.md` for the final schema. This
 > document describes the raw `skill-validator evaluate` output retained under
 > `_agent-evaluation/` for custom-agent diagnosis and for historical results.
+> The separate PR **Delta vs main** gate applies to adapted skill results,
+> not to the native-agent output documented here. Use the Vally results
+> guide above to investigate dashboard baseline regressions.
 >
 > The current Vally workflow makes up to two targeted retry passes before
 > adaptation when a required baseline or isolated-skilled record has an exact
@@ -150,9 +181,17 @@ behavior against the corrected executor.
 > or evaluation data stops deployment. This fallback does not repair session-data
 > publication or update the viewer.
 
-> Current Vally PR evaluations default to `claude-sonnet-5` and `gpt-5.6-luna`,
-> with judges `gpt-6.1-terra` and `claude-haiku-4.5`, respectively.
+> Current Vally PR evaluations default to `claude-sonnet-5.5` and `gpt-6-luna`,
+> with judges `gpt-6.1-terra` and `claude-haiku-4.5`, respectively. Scheduled
+> default-profile runs also add `auto` (Fusion High), judged by
+> `claude-haiku-4.5`. Fusion runs only skill evals.
 > Explicit profiles and the scheduled cadence can select other models.
+> Thursday's `focus` profile runs `gpt-6.1-sol` and `gpt-6.1-terra` with
+> `claude-haiku-4.5` as judge for both. The `sol` profile and `/evaluate --sol`
+> still run `gpt-6.1-sol` alone.
+> Sunday's `newer` profile runs `claude-opus-5.5` and `gemini-4-neon`;
+> `gpt-6.1-terra` judges both. Manual `newer` and `/evaluate --newer` still run
+> `gpt-6-astra` and `claude-opus-5.5`.
 > These defaults do not change the model fields in historical results or the
 > legacy schema below. Health and issue-triage workflow models are separate.
 
@@ -490,9 +529,11 @@ Each scenario includes two required runs (baseline + isolated). It may also incl
 > `dotnet dnx Microsoft.AITools.BinlogMcp --yes --prerelease` stdio launch
 > shape as input, then rewrites it to package version 3.0.2 with a
 > validator-owned NuGet configuration, trusted source, and private package and
-> HTTP caches. Plugin-supplied environment variables, arbitrary runtimes,
-> scripts, projects, and package substitutions are rejected before the server
-> starts.
+> HTTP caches. The validator also disables the server's generic-host
+> configuration reload (`DOTNET_hostBuilder__reloadConfigOnChange=false`), as
+> the shipped manifests do. Plugin-supplied environment variables, arbitrary
+> runtimes, scripts, projects, and package substitutions are rejected before
+> the server starts.
 
 > **Command graders:** A Vally `run-command` grader with an explicit `args`
 > array executes `command` directly with those argument boundaries preserved.
